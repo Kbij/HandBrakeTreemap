@@ -47,6 +47,19 @@
             <Setter Property="HorizontalAlignment" Value="Stretch"/>
             <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
         </Style>
+        <!-- "Inline omzetten": rood zodra aangevinkt (originelen worden meteen verwijderd). -->
+        <Style Selector="CheckBox.inline:checked TextBlock">
+            <Setter Property="Foreground" Value="#CF222E"/>
+            <Setter Property="FontWeight" Value="Bold"/>
+        </Style>
+        <Style Selector="CheckBox.inline:checked /template/ Border#NormalRectangle">
+            <Setter Property="Background" Value="#CF222E"/>
+            <Setter Property="BorderBrush" Value="#CF222E"/>
+        </Style>
+        <Style Selector="CheckBox.inline:checked:pointerover /template/ Border#NormalRectangle">
+            <Setter Property="Background" Value="#A40E26"/>
+            <Setter Property="BorderBrush" Value="#A40E26"/>
+        </Style>
         <Style Selector="Button.danger">
             <Setter Property="Background" Value="#CF222E"/>
             <Setter Property="Foreground" Value="White"/>
@@ -67,7 +80,7 @@
                            Classes="accent" IsEnabled="{Binding IsNotBusy}"/>
             </Grid>
 
-            <Grid ColumnDefinitions="Auto,*,Auto,Auto">
+            <Grid ColumnDefinitions="Auto,*,Auto,Auto,Auto">
                 <TextBlock Grid.Column="0" Text="HandBrakeCLI:" VerticalAlignment="Center" Margin="0,0,8,0"/>
                 <TextBox   Grid.Column="1" Text="{Binding HandBrakePath}" IsEnabled="{Binding IsNotBusy}"/>
                 <Button    Grid.Column="2" Content="Zoeken…" Click="OnBrowseHandBrake" Margin="6,0,0,0"
@@ -75,10 +88,13 @@
                            ToolTip.Tip="Kies HandBrakeCLI.exe op je pc"/>
                 <Button    Grid.Column="3" Content="Test" Click="OnRefreshHandBrake" Margin="6,0,0,0"
                            IsEnabled="{Binding IsNotBusy}"/>
+                <Button    Grid.Column="4" Content="Tools bijwerken" Click="OnUpdateTools" Margin="6,0,0,0"
+                           IsEnabled="{Binding IsNotBusy}"
+                           ToolTip.Tip="Downloadt de laatste HandBrakeCLI (github.com/HandBrake) en ffmpeg (gyan.dev essentials, via github.com/GyanD/codexffmpeg) naar %LOCALAPPDATA%\HandBrakeTreemap\tools en gebruikt die voortaan. Slaat over wat al up-to-date is."/>
             </Grid>
             <TextBlock Text="{Binding HandBrakeStatus}" Classes="muted" FontSize="12"/>
 
-            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto,Auto">
+            <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto">
                 <TextBlock Grid.Column="0" Text="Preset:" VerticalAlignment="Center" Margin="0,0,8,0"/>
                 <ComboBox  Grid.Column="1" MinWidth="300" MaxDropDownHeight="500"
                            ItemsSource="{Binding Presets}" SelectedItem="{Binding SelectedPreset, Mode=TwoWay}"
@@ -100,11 +116,18 @@
                 <NumericUpDown Grid.Column="6" Value="{Binding MinSavingPercent}" Minimum="0" Maximum="100"
                                Increment="1" FormatString="0" Width="110" IsEnabled="{Binding IsNotBusy}"/>
                 <TextBlock Grid.Column="7" Text="%" VerticalAlignment="Center" Margin="4,0,0,0"/>
+                <CheckBox  Grid.Column="8" Content="Normaliseer audio" IsChecked="{Binding NormalizeAudio}"
+                           Margin="16,0,0,0" VerticalAlignment="Center" IsEnabled="{Binding IsNotBusy}"
+                           ToolTip.Tip="Na HandBrake: alle audiosporen van de nieuwe .mkv even luid maken met ffmpeg loudnorm (EBU R128, −16 LUFS). Werkt voor elk bronformaat. De video wordt gekopieerd, alleen de audio wordt opnieuw gecodeerd (AAC). Vraagt ffmpeg (winget install Gyan.FFmpeg, of ffmpeg.exe naast de app)."/>
             </Grid>
-            <Grid ColumnDefinitions="*,Auto">
-                <TextBlock Grid.Column="0" Text="{Binding PresetInfo}" Classes="muted" FontSize="12"
+            <Grid ColumnDefinitions="Auto,*,Auto">
+                <TextBlock Grid.Column="0" Text="{Binding AudioInfo}" FontSize="12" VerticalAlignment="Center"
+                           Margin="0,0,16,0" Classes="muted" Classes.done="{Binding AudioActive}"
+                           FontWeight="SemiBold"
+                           ToolTip.Tip="Uit de HandBrake-preset (Audio-tab: DRC, Gain, Normalize Mix). DRC werkt alleen op AC3-bronaudio die opnieuw gecodeerd wordt, niet op passthrough."/>
+                <TextBlock Grid.Column="1" Text="{Binding PresetInfo}" Classes="muted" FontSize="12"
                            TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
-                <Button Grid.Column="1" Content="Presets opnieuw zoeken" Click="OnReloadPresets"
+                <Button Grid.Column="2" Content="Presets opnieuw zoeken" Click="OnReloadPresets"
                         Padding="8,2" FontSize="12" IsEnabled="{Binding IsNotBusy}"/>
             </Grid>
         </StackPanel>
@@ -127,22 +150,26 @@
                               SelectedItem="{Binding SelectedNode, Mode=TwoWay}">
                         <TreeView.ItemTemplate>
                             <TreeDataTemplate x:DataType="m:FolderNode" ItemsSource="{Binding Children}">
-                                <Grid ColumnDefinitions="*,100,90,50,90" Classes="row"
+                                <Grid ColumnDefinitions="Auto,*,100,90,50,90" Classes="row"
                                       Classes.leftover="{Binding HasLeftoverOriginals}"
                                       Classes.converting="{Binding IsConverting}"
                                       ToolTip.Tip="{Binding RowTip}">
-                                    <TextBlock Grid.Column="0" Text="{Binding Name}" VerticalAlignment="Center"
+                                    <CheckBox Grid.Column="0" IsChecked="{Binding IsChecked, Mode=TwoWay}"
+                                              IsThreeState="False" MinWidth="0" MinHeight="0" Padding="0"
+                                              Margin="0,0,6,0" VerticalAlignment="Center"
+                                              ToolTip.Tip="Aanvinken om mee om te zetten met 'Zet aangevinkte mappen om'"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding Name}" VerticalAlignment="Center"
                                                Classes="name"
                                                TextTrimming="CharacterEllipsis"
                                                Classes.done="{Binding IsDone}"/>
-                                    <ProgressBar Grid.Column="1" Minimum="0" Maximum="100" MinWidth="0"
+                                    <ProgressBar Grid.Column="2" Minimum="0" Maximum="100" MinWidth="0"
                                                  Height="8" Margin="8,0" VerticalAlignment="Center"
                                                  Value="{Binding PendingFraction}"/>
-                                    <TextBlock Grid.Column="2" Text="{Binding PendingDisplay}"
+                                    <TextBlock Grid.Column="3" Text="{Binding PendingDisplay}"
                                                HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    <TextBlock Grid.Column="3" Text="{Binding CountDisplay}" Classes="muted"
+                                    <TextBlock Grid.Column="4" Text="{Binding CountDisplay}" Classes="muted"
                                                HorizontalAlignment="Right" VerticalAlignment="Center"/>
-                                    <TextBlock Grid.Column="4" Text="{Binding SavedDisplay}" Classes="done"
+                                    <TextBlock Grid.Column="5" Text="{Binding SavedDisplay}" Classes="done"
                                                HorizontalAlignment="Right" VerticalAlignment="Center"/>
                                 </Grid>
                             </TreeDataTemplate>
@@ -201,13 +228,31 @@
 
         <!-- ============ Bottom: actions + progress + status ============ -->
         <StackPanel Grid.Row="2" Spacing="6">
+            <Grid ColumnDefinitions="Auto,*">
+                <Button Grid.Column="0" Content="Vinkjes wissen" Click="OnClearChecks" IsEnabled="{Binding HasChecked}"
+                        Padding="8,2" FontSize="12" Margin="0,0,8,0"/>
+                <TextBlock Grid.Column="1" Text="{Binding CheckedText}" VerticalAlignment="Center"
+                           Classes="muted" TextTrimming="CharacterEllipsis"/>
+            </Grid>
+
             <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto">
-                <Button Grid.Column="0" Content="Zet geselecteerde map om" Click="OnConvertFolder"
+                <!-- One convert button: ticked folders when there are ticks, otherwise the selected folder. -->
+                <Button Grid.Column="0" Content="{Binding ConvertButtonText}" Click="OnConvert"
                         Classes="accent" IsEnabled="{Binding IsNotBusy}"/>
                 <Button Grid.Column="1" Content="Stop" Click="OnCancel" Margin="6,0,0,0"
                         IsEnabled="{Binding IsBusy}"/>
-                <Button Grid.Column="2" Content="Controleer omzettingen" Click="OnVerify" Margin="18,0,0,0"
-                        IsEnabled="{Binding IsNotBusy}"/>
+                <CheckBox Grid.Column="3" Classes="inline" IsChecked="{Binding InlineConvert}"
+                          IsEnabled="{Binding IsNotBusy}" Margin="18,0,0,0" VerticalAlignment="Center"
+                          ToolTip.Tip="Per bestand: omzetten → controleren (duur) → origineel DEFINITIEF verwijderen (niet naar de prullenbak) → volgende bestand. Spaart schijfruimte tijdens het omzetten. Is de controle niet in orde, dan blijft het origineel staan.">
+                    <TextBlock Text="Inline omzetten (origineel meteen verwijderen)"/>
+                </CheckBox>
+                <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" Margin="18,0,0,0">
+                    <Button Content="Controleer omzettingen" Click="OnVerify"
+                            IsEnabled="{Binding IsNotBusy}"/>
+                    <Button Content="Codecs .mkv" Click="OnCheckMkvCodecs"
+                            IsEnabled="{Binding IsNotBusy}"
+                            ToolTip.Tip="Leest de videocodec van alle .mkv-bestanden in deze map (zonder ffmpeg) en toont welke nog geen H.265 zijn. Rapport in de log + CSV."/>
+                </StackPanel>
 
                 <CheckBox Grid.Column="4" Content="Alleen gecontroleerde" IsChecked="{Binding OnlyVerified}"
                           VerticalAlignment="Center"/>
@@ -258,12 +303,26 @@
                     <Button Grid.Column="2" Content="Kopieer" Click="OnCopyLog" Padding="8,1" FontSize="11" Margin="0,0,4,0"/>
                     <Button Grid.Column="3" Content="Wis" Click="OnClearLog" Padding="8,1" FontSize="11"/>
                 </Grid>
-                <ScrollViewer Grid.Row="1" x:Name="LogScroll" Background="#F6F8FA"
-                              HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
-                    <SelectableTextBlock Text="{Binding LogText}" TextWrapping="Wrap"
-                                         FontFamily="Consolas, Courier New" FontSize="12"
-                                         Padding="8,4,8,14"/>
-                </ScrollViewer>
+                <!-- Read-only TextBox: select with mouse/Shift+arrows, Ctrl+C or right-click > Copy.
+                     Text is set from code-behind so a selection survives new log lines. -->
+                <TextBox Grid.Row="1" x:Name="LogBox"
+                         IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap"
+                         Background="#F6F8FA" BorderThickness="0" CornerRadius="0"
+                         MinHeight="0" Padding="8,4,8,14"
+                         FontFamily="Consolas, Courier New" FontSize="12"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         ScrollViewer.VerticalScrollBarVisibility="Auto">
+                    <TextBox.Styles>
+                        <!-- Keep the light background when hovered/focused (Fluent would change it). -->
+                        <Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement">
+                            <Setter Property="Background" Value="#F6F8FA"/>
+                        </Style>
+                        <Style Selector="TextBox:focus /template/ Border#PART_BorderElement">
+                            <Setter Property="Background" Value="#F6F8FA"/>
+                            <Setter Property="BorderThickness" Value="0"/>
+                        </Style>
+                    </TextBox.Styles>
+                </TextBox>
             </Grid>
         </Border>
     </Grid>

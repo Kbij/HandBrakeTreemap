@@ -10,6 +10,7 @@ using Avalonia.Layout;
 using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using HandBrakeTreemap.Models;
 using HandBrakeTreemap.Services;
 using HandBrakeTreemap.ViewModels;
@@ -28,21 +29,40 @@ public partial class MainWindow : Window
         this.FindControl<ListBox>("FileList")?.AddHandler(
             InputElement.DoubleTappedEvent, OnFileDoubleTapped, RoutingStrategies.Bubble, handledEventsToo: true);
 
+        InitLogBox();
+
         DataContextChanged += (_, _) =>
         {
             if (DataContext is MainViewModel vm)
+            {
                 vm.PropertyChanged += (_, e) =>
                 {
                     if (e.PropertyName == nameof(MainViewModel.LogText))
-                        // After layout, so the new line is measured before we scroll.
-                        Avalonia.Threading.Dispatcher.UIThread.Post(ScrollLogToEnd,
-                            Avalonia.Threading.DispatcherPriority.Background);
+                    {
+                        if (Avalonia.Threading.Dispatcher.UIThread.CheckAccess()) UpdateLogBox();
+                        else Avalonia.Threading.Dispatcher.UIThread.Post(UpdateLogBox);
+                    }
                 };
+                UpdateLogBox(); // lines logged before the window got its DataContext
+            }
         };
     }
 
     // --- Scan / HandBrake ---------------------------------------------------------------
     private async void OnScan(object? sender, RoutedEventArgs e) => await Vm.ScanAsync();
+
+    private async void OnUpdateTools(object? sender, RoutedEventArgs e)
+    {
+        var ok = await ConfirmAsync(
+            "Tools bijwerken",
+            "De laatste versies van HandBrakeCLI en ffmpeg downloaden?\n\n" +
+            "• HandBrakeCLI van github.com/HandBrake/HandBrake (±20 MB)\n" +
+            "• ffmpeg (essentials) van github.com/GyanD/codexffmpeg (±100 MB)\n\n" +
+            $"Ze komen in {ToolUpdater.ToolsDir} en worden daarna automatisch gebruikt. " +
+            "Wat al up-to-date is, wordt overgeslagen.",
+            "Downloaden");
+        if (ok) await Vm.UpdateToolsAsync();
+    }
 
     private async void OnRefreshHandBrake(object? sender, RoutedEventArgs e)
     {
@@ -125,7 +145,14 @@ public partial class MainWindow : Window
     }
 
     // --- Convert / verify / delete ------------------------------------------------------
-    private async void OnConvertFolder(object? sender, RoutedEventArgs e)
+    /// <summary>The single convert button: ticked folders if any are ticked, else the selected folder.</summary>
+    private async void OnConvert(object? sender, RoutedEventArgs e)
+    {
+        if (Vm.HasChecked) await ConvertCheckedAsync();
+        else await ConvertSelectedFolderAsync();
+    }
+
+    private async Task ConvertSelectedFolderAsync()
     {
         var node = Vm.SelectedNode ?? Vm.Root;
         if (node == null)
@@ -142,15 +169,53 @@ public partial class MainWindow : Window
         var ok = await ConfirmAsync(
             "Map omzetten",
             $"{node.PendingCount} bestand(en) ({Format.Bytes(node.PendingBytes)}) in\n{node.FullPath}\n" +
-            $"omzetten met preset \"{Vm.SelectedPreset?.Name}\"?\n\nDe originele bestanden blijven staan.",
+            $"omzetten met preset \"{Vm.SelectedPreset?.Name}\"?\n\n" + OriginalsNote,
             "Omzetten");
         if (ok)
             await Vm.ConvertFolderAsync();
     }
 
+    private async Task ConvertCheckedAsync()
+    {
+        var queue = Vm.CheckedPendingFiles();
+        if (queue.Count == 0)
+        {
+            Vm.Status = Vm.HasChecked ? "Niets meer om te zetten in de aangevinkte mappen." : "Vink eerst een of meer mappen aan.";
+            return;
+        }
+
+        var folders = Vm.Root!.CheckedTopFolders().Select(n => n.FullPath).ToList();
+        var list = string.Join("\n", folders.Take(12).Select(p => "• " + p));
+        if (folders.Count > 12) list += $"\n… en nog {folders.Count - 12}";
+
+        var ok = await ConfirmAsync(
+            "Aangevinkte mappen omzetten",
+            $"{queue.Count} bestand(en) ({Format.Bytes(queue.Sum(f => f.SizeBytes))}) in {folders.Count} map(pen)\n" +
+            $"omzetten met preset \"{Vm.SelectedPreset?.Name}\"?\n\n{list}\n\n" + OriginalsNote,
+            "Omzetten");
+        if (ok)
+            await Vm.ConvertCheckedAsync();
+    }
+
+    /// <summary>Zin voor de bevestigingsdialogen, afhankelijk van "Inline omzetten".</summary>
+    private string OriginalsNote => Vm.InlineConvert
+        ? "⚠ INLINE: na elke omzetting wordt de .mkv gecontroleerd en het origineel meteen " +
+          "DEFINITIEF verwijderd (niet naar de prullenbak). Bij een controleprobleem blijft het origineel staan."
+        : "De originele bestanden blijven staan.";
+
+    private void OnClearChecks(object? sender, RoutedEventArgs e) => Vm.ClearChecks();
+
     private void OnCancel(object? sender, RoutedEventArgs e) => Vm.Cancel();
 
     private async void OnVerify(object? sender, RoutedEventArgs e) => await Vm.VerifyFolderAsync();
+
+    private async void OnCheckMkvCodecs(object? sender, RoutedEventArgs e)
+    {
+        var csv = await Vm.CheckMkvCodecsAsync();
+        if (csv != null && await ConfirmAsync("Codec-controle klaar",
+                Vm.Status + "\n\nHet volledige overzicht staat in:\n" + csv + "\n\nRapport openen (Excel)?", "Openen"))
+            FileOps.Open(csv);
+    }
 
     private async void OnDeleteOriginals(object? sender, RoutedEventArgs e)
     {
@@ -234,7 +299,7 @@ public partial class MainWindow : Window
         {
             var ok = await ConfirmAsync(
                 "Bestand omzetten",
-                $"{f.Name} ({Format.Bytes(f.SizeBytes)})\nomzetten met preset \"{Vm.SelectedPreset?.Name}\"?\n\nHet origineel blijft staan.",
+                $"{f.Name} ({Format.Bytes(f.SizeBytes)})\nomzetten met preset \"{Vm.SelectedPreset?.Name}\"?\n\n" + OriginalsNote,
                 "Omzetten");
             if (!ok) return;
         }
@@ -306,18 +371,89 @@ public partial class MainWindow : Window
     // --- Log panel ----------------------------------------------------------------------
     private void OnClearLog(object? sender, RoutedEventArgs e) => Vm.ClearLog();
 
+    /// <summary>"Kopieer": the selected text if there is a selection, otherwise the whole log.</summary>
     private async void OnCopyLog(object? sender, RoutedEventArgs e)
     {
-        if (Clipboard != null)
-            await Clipboard.SetTextAsync(Vm.LogText);
+        if (Clipboard == null) return;
+        var sel = _logBox?.SelectedText;
+        await Clipboard.SetTextAsync(string.IsNullOrEmpty(sel) ? Vm.LogText : sel);
     }
 
     private void OnOpenLogFile(object? sender, RoutedEventArgs e) => FileOps.Open(Log.FilePath);
 
-    /// <summary>Keep the log scrolled to the newest line.</summary>
-    private void ScrollLogToEnd()
+    private TextBox? _logBox;
+    private long _logTrimSeen;
+    private bool _logPointerDown;
+    private bool _logPending;
+
+    private void InitLogBox()
     {
-        this.FindControl<ScrollViewer>("LogScroll")?.ScrollToEnd();
+        _logBox = this.FindControl<TextBox>("LogBox");
+        if (_logBox == null) return;
+        // While the mouse is down in the log (dragging a selection) don't touch the text; catch up on release.
+        _logBox.AddHandler(PointerPressedEvent, (_, _) => _logPointerDown = true,
+            RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
+        _logBox.AddHandler(PointerReleasedEvent, (_, _) =>
+        {
+            _logPointerDown = false;
+            if (_logPending) Avalonia.Threading.Dispatcher.UIThread.Post(UpdateLogBox);
+        }, RoutingStrategies.Tunnel | RoutingStrategies.Bubble, handledEventsToo: true);
+        _logBox.AddHandler(PointerCaptureLostEvent, (_, _) =>
+        {
+            _logPointerDown = false;
+            if (_logPending) Avalonia.Threading.Dispatcher.UIThread.Post(UpdateLogBox);
+        }, RoutingStrategies.Bubble, handledEventsToo: true);
+    }
+
+    /// <summary>
+    /// Put the latest log text in the box. Keeps the user's selection (shifted when old lines were
+    /// trimmed off the top) and only follows the newest line when the view was already at the bottom
+    /// and nothing is selected.
+    /// </summary>
+    private void UpdateLogBox()
+    {
+        var box = _logBox;
+        if (box == null || DataContext is not MainViewModel vm) return;
+        if (_logPointerDown) { _logPending = true; return; }
+        _logPending = false;
+
+        var text = vm.LogText ?? string.Empty;
+        long trimmed = vm.LogTrimmedChars;
+        bool cleared = trimmed < _logTrimSeen || text.Length == 0;
+        int shift = cleared ? 0 : (int)Math.Min(int.MaxValue, trimmed - _logTrimSeen);
+        _logTrimSeen = trimmed;
+
+        int selStart = box.SelectionStart, selEnd = box.SelectionEnd;
+        bool hasSel = !cleared && selStart != selEnd;
+
+        var sv = box.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
+        bool atBottom = sv == null || sv.Offset.Y + sv.Viewport.Height >= sv.Extent.Height - 4;
+        var oldOffset = sv?.Offset ?? default;
+
+        box.Text = text;
+
+        if (hasSel)
+        {
+            int s = Math.Clamp(selStart - shift, 0, text.Length);
+            int e = Math.Clamp(selEnd - shift, 0, text.Length);
+            if (s != e)
+            {
+                box.SelectionStart = s;
+                box.SelectionEnd = e;
+            }
+            else hasSel = false; // the selected lines scrolled out of the 2000-line window
+        }
+
+        bool follow = atBottom && !hasSel;
+        if (follow) box.CaretIndex = text.Length;
+
+        // After layout, so the new lines are measured before we scroll.
+        Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+        {
+            if (sv == null) return;
+            if (follow) sv.ScrollToEnd();
+            else sv.Offset = oldOffset; // stay where the user was reading/selecting
+        }, Avalonia.Threading.DispatcherPriority.Background);
     }
 
     // --- Simple confirm dialog ----------------------------------------------------------

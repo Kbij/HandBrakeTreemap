@@ -120,6 +120,7 @@ public static class FolderScanner
         {
             subs = dir.EnumerateDirectories()
                       .Where(d => (d.Attributes & FileAttributes.ReparsePoint) == 0) // no junction loops
+                      .Where(d => !d.Name.Equals(LongPath.WorkDirName, StringComparison.OrdinalIgnoreCase))
                       .ToList();
         }
         catch (Exception)

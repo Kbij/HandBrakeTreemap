@@ -24,7 +24,14 @@ public sealed class MainViewModel : ViewModelBase
     {
         Log.Line += OnLogLine;
         string built = "?";
-        try { built = File.GetLastWriteTime(typeof(MainViewModel).Assembly.Location).ToString("yyyy-MM-dd HH:mm:ss"); } catch { }
+        try
+        {
+            // Single-file publish: Assembly.Location is empty, so fall back to the exe itself.
+            var exe = typeof(MainViewModel).Assembly.Location;
+            if (string.IsNullOrEmpty(exe)) exe = Environment.ProcessPath ?? "";
+            if (exe.Length > 0) built = File.GetLastWriteTime(exe).ToString("yyyy-MM-dd HH:mm:ss");
+        }
+        catch { }
         Log.Info($"HandBrake Treemap gestart (build {built}). Logbestand: {Log.FilePath}");
 
         // --- Restore settings (registry) ---
@@ -38,6 +45,8 @@ public sealed class MainViewModel : ViewModelBase
         MinSavingPercent = AppSettings.GetDecimal(AppSettings.MinSavingPercent) ?? 5;
         OnlyVerified = AppSettings.GetBool(AppSettings.OnlyVerified) ?? true;
         UseRecycleBin = FileOps.RecycleBinSupported && (AppSettings.GetBool(AppSettings.UseRecycleBin) ?? true);
+        NormalizeAudio = AppSettings.GetBool(AppSettings.NormalizeAudio) ?? false;
+        InlineConvert = AppSettings.GetBool(AppSettings.InlineConvert) ?? false;
         _savedPresetName = AppSettings.GetString(AppSettings.Preset);
 
         foreach (var n in PresetCatalog.FallbackBuiltIn)
@@ -56,16 +65,27 @@ public sealed class MainViewModel : ViewModelBase
     private string _logText = string.Empty;
     public string LogText { get => _logText; private set => SetField(ref _logText, value); }
 
+    /// <summary>
+    /// Total characters dropped from the start of <see cref="LogText"/> since the last clear (old lines
+    /// beyond <see cref="MaxLogLines"/>). Lets the view keep a selection in place while lines come in.
+    /// </summary>
+    public long LogTrimmedChars { get; private set; }
+
     private void OnLogLine(string line) => Post(() =>
     {
         _logLines.AddLast(line);
-        while (_logLines.Count > MaxLogLines) _logLines.RemoveFirst();
+        while (_logLines.Count > MaxLogLines)
+        {
+            LogTrimmedChars += _logLines.First!.Value.Length + Environment.NewLine.Length;
+            _logLines.RemoveFirst();
+        }
         LogText = string.Join(Environment.NewLine, _logLines);
     });
 
     public void ClearLog()
     {
         _logLines.Clear();
+        LogTrimmedChars = 0;
         LogText = string.Empty;
     }
 
@@ -113,12 +133,75 @@ public sealed class MainViewModel : ViewModelBase
         get => _selectedPreset;
         set
         {
-            if (SetField(ref _selectedPreset, value) && value != null && !_reloadingPresets)
+            if (SetField(ref _selectedPreset, value))
             {
-                _savedPresetName = value.Name;
-                Save(AppSettings.Preset, value.Name);
+                UpdateAudioInfo();
+                if (value != null && !_reloadingPresets)
+                {
+                    _savedPresetName = value.Name;
+                    Save(AppSettings.Preset, value.Name);
+                }
             }
         }
+    }
+
+    private string _audioInfo = string.Empty;
+    /// <summary>"Audio-normalisatie actief: DRC 2,0" / "Audio-normalisatie: uit" for the chosen preset.</summary>
+    public string AudioInfo { get => _audioInfo; private set => SetField(ref _audioInfo, value); }
+
+    private bool _audioActive;
+    public bool AudioActive { get => _audioActive; private set => SetField(ref _audioActive, value); }
+
+    private bool _normalizeAudio;
+    /// <summary>After HandBrake, normalise the audio of every new .mkv with ffmpeg loudnorm (any source format).</summary>
+    public bool NormalizeAudio
+    {
+        get => _normalizeAudio;
+        set
+        {
+            if (!SetField(ref _normalizeAudio, value)) return;
+            Save(AppSettings.NormalizeAudio, value.ToString());
+            if (value) _ffmpegPath = AudioNormalizer.LocateFfmpeg();
+            UpdateAudioInfo();
+        }
+    }
+
+    private string? _ffmpegPath = AudioNormalizer.LocateFfmpeg();
+
+    private void UpdateAudioInfo()
+    {
+        var p = SelectedPreset;
+        string? desc = null;
+        bool presetActive = false;
+        if (p != null)
+        {
+            var file = p.ImportFile ?? (string.IsNullOrWhiteSpace(PresetImportFile) ? null : PresetImportFile);
+            desc = PresetCatalog.DescribeAudioProcessing(file, p.Name, out presetActive);
+        }
+        var presetText = desc switch
+        {
+            null when p?.IsCustom == true => "preset niet leesbaar",
+            null or "uit" => null,
+            _ => "preset: " + desc
+        };
+
+        if (NormalizeAudio)
+        {
+            if (_ffmpegPath == null)
+            {
+                AudioActive = false;
+                AudioInfo = "⚠ Normaliseer audio staat aan, maar ffmpeg is niet gevonden — installeer met 'winget install Gyan.FFmpeg' " +
+                            "of zet ffmpeg.exe naast de app.";
+                return;
+            }
+            AudioActive = true;
+            AudioInfo = "🔊 Audio-normalisatie actief: " + AudioNormalizer.Description +
+                        (presetText != null ? "  •  " + presetText : "");
+            return;
+        }
+        AudioActive = presetActive;
+        AudioInfo = presetActive ? "🔊 Audio-normalisatie actief (" + presetText + ")"
+                  : "Audio-normalisatie: uit" + (presetText != null ? " (" + presetText + ")" : "");
     }
 
     private string _presetInfo = string.Empty;
@@ -204,6 +287,18 @@ public sealed class MainViewModel : ViewModelBase
     {
         get => _onlyVerified;
         set { if (SetField(ref _onlyVerified, value)) Save(AppSettings.OnlyVerified, value.ToString()); }
+    }
+
+    private bool _inlineConvert;
+    /// <summary>
+    /// "Inline omzetten": per bestand omzetten → controleren (duur) → origineel DEFINITIEF
+    /// verwijderen → volgende bestand. Spaart schijfruimte tijdens lange runs. Het origineel
+    /// wordt alleen verwijderd als de controle "in orde" is; anders blijft het staan.
+    /// </summary>
+    public bool InlineConvert
+    {
+        get => _inlineConvert;
+        set { if (SetField(ref _inlineConvert, value)) Save(AppSettings.InlineConvert, value.ToString()); }
     }
 
     // --- Tree ---------------------------------------------------------------------------
@@ -324,6 +419,57 @@ public sealed class MainViewModel : ViewModelBase
 
     public Task RefreshHandBrakeAsync() => ProbeHandBrakeAsync();
 
+    // --- External tools -----------------------------------------------------------------
+    /// <summary>
+    /// "Tools bijwerken": download the latest HandBrakeCLI and ffmpeg into the app's tools folder
+    /// and start using them.
+    /// </summary>
+    public async Task UpdateToolsAsync()
+    {
+        if (IsBusy) return;
+        IsBusy = true;
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+        Status = "Tools bijwerken…";
+        Log.Info($"Tools bijwerken naar {ToolUpdater.ToolsDir}");
+        try
+        {
+            var results = await Task.Run(() => ToolUpdater.UpdateAllAsync(
+                (text, pct) => Post(() => { CurrentFileText = text; OverallProgress = pct; }), token), token);
+
+            var hb = results.FirstOrDefault(r => r.Tool == "HandBrakeCLI");
+            if (hb is { Ok: true, Path: not null })
+                HandBrakePath = hb.Path;
+            _ffmpegPath = AudioNormalizer.LocateFfmpeg();
+            if (_ffmpegPath != null) Log.Info($"ffmpeg: {_ffmpegPath}");
+
+            Status = "Tools: " + string.Join("  •  ", results.Select(r =>
+                !r.Ok ? $"{r.Tool} mislukt ({r.Error})"
+                : r.Updated ? $"{r.Tool} bijgewerkt naar {r.Version}"
+                : $"{r.Tool} al up-to-date ({r.Version})"));
+            Log.Info(Status);
+            await ProbeHandBrakeAsync();
+            UpdateAudioInfo();
+        }
+        catch (OperationCanceledException)
+        {
+            Status = "Tools bijwerken gestopt.";
+        }
+        catch (Exception ex)
+        {
+            Status = "Tools bijwerken mislukt: " + ex.Message;
+            Log.Error("Tools bijwerken mislukt", ex);
+        }
+        finally
+        {
+            CurrentFileText = string.Empty;
+            OverallProgress = 0;
+            IsBusy = false;
+            _cts?.Dispose();
+            _cts = null;
+        }
+    }
+
     // --- Scan ---------------------------------------------------------------------------
     public async Task ScanAsync()
     {
@@ -340,10 +486,18 @@ public sealed class MainViewModel : ViewModelBase
         var previouslySelected = SelectedNode?.FullPath;
         _cts = new CancellationTokenSource();
         var folder = FolderPath;
+        LongPath.CleanWorkDir(folder); // left-over short aliases / unfinished outputs for long paths
 
         try
         {
             var result = await Task.Run(() => FolderScanner.Scan(folder, _cts.Token), _cts.Token);
+
+            // Keep the ticks from the previous scan (same folders).
+            var previouslyChecked = Root?.CheckedPaths().ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (Root != null) Root.CheckChanged -= OnCheckChanged;
+            if (previouslyChecked is { Count: > 0 })
+                result.Root.ApplyCheckedPaths(previouslyChecked);
+            result.Root.CheckChanged += OnCheckChanged;
 
             Roots.Clear();
             Roots.Add(result.Root);
@@ -420,6 +574,63 @@ public sealed class MainViewModel : ViewModelBase
         TotalText = r == null
             ? string.Empty
             : $"Hele scan: {Format.Bytes(r.PendingBytes)} te doen • {Format.Bytes(r.SavedBytes)} bespaard";
+        UpdateCheckedText();
+    }
+
+    // --- Ticked folders -----------------------------------------------------------------
+    private string _checkedText = "Geen mappen aangevinkt";
+    /// <summary>"Aangevinkt: 3 mappen • 42 bestanden • 120 GB te doen".</summary>
+    public string CheckedText { get => _checkedText; private set => SetField(ref _checkedText, value); }
+
+    private bool _hasChecked;
+    public bool HasChecked
+    {
+        get => _hasChecked;
+        private set { if (SetField(ref _hasChecked, value)) OnPropertyChanged(nameof(ConvertButtonText)); }
+    }
+
+    /// <summary>Label of the single convert button, so it's always clear what it will do.</summary>
+    public string ConvertButtonText => HasChecked ? "Zet aangevinkte mappen om" : "Zet geselecteerde map om";
+
+    private void OnCheckChanged() => UpdateCheckedText();
+
+    private void UpdateCheckedText()
+    {
+        var r = Root;
+        if (r == null || !r.AnyChecked)
+        {
+            HasChecked = false;
+            CheckedText = "Geen mappen aangevinkt";
+            return;
+        }
+        var pending = r.CheckedFiles().Where(f => f.IsPending).ToList();
+        int folders = r.CheckedTopFolders().Count();
+        HasChecked = true;
+        CheckedText = $"Aangevinkt: {folders} map(pen) • {pending.Count} bestand(en) • " +
+                      $"{Format.Bytes(pending.Sum(f => f.SizeBytes))} te doen";
+    }
+
+    public void ClearChecks() => Root?.ClearChecks();
+
+    /// <summary>Pending files in all ticked folders.</summary>
+    public List<VideoFile> CheckedPendingFiles() =>
+        Root?.CheckedFiles().Where(f => f.IsPending)
+            .OrderBy(f => f.FullPath, StringComparer.CurrentCultureIgnoreCase)
+            .ToList() ?? new List<VideoFile>();
+
+    /// <summary>Convert every not-yet-converted video in the ticked folders, as one run.</summary>
+    public async Task ConvertCheckedAsync()
+    {
+        if (IsBusy) return;
+        var queue = CheckedPendingFiles();
+        if (queue.Count == 0)
+        {
+            Status = HasChecked ? "Niets meer om te zetten in de aangevinkte mappen." : "Vink eerst een of meer mappen aan.";
+            return;
+        }
+        var folders = Root!.CheckedTopFolders().Select(n => n.FullPath).ToList();
+        Log.Info("Aangevinkte mappen:" + string.Concat(folders.Select(p => Environment.NewLine + "  " + p)));
+        await ConvertQueueAsync(queue, "aangevinkte mappen", $"Aangevinkte mappen omzetten ({folders.Count})");
     }
 
     private void FileChanged(VideoFile file)
@@ -488,6 +699,9 @@ public sealed class MainViewModel : ViewModelBase
         if (presetItem == null)
         {
             Status = "Kies eerst een preset.";
+            IsBusy = false;
+            _cts?.Dispose();
+            _cts = null;
             return;
         }
         var preset = presetItem.Name;
@@ -498,10 +712,29 @@ public sealed class MainViewModel : ViewModelBase
         int converted = 0, failed = 0, notWorth = 0;
         var minPct = MinSavingPercent;
         long origBytes = 0, mkvBytes = 0;
-        bool cancelled = false;
+        bool cancelled = false, stopAfterThis = false;
+        string? fatalReason = null;
+        var inline = InlineConvert;
+        int inlineDeleted = 0, inlineKept = 0;
+        long inlineFreed = 0;
         SessionText = string.Empty;
         Log.Info($"{logTitle} — {queue.Count} bestand(en), {Format.Bytes(totalBytes)}, " +
-                 $"preset '{preset}'{(importFile != null ? $" uit {importFile}" : "")}, min. besparing {minPct}%");
+                 $"preset '{preset}'{(importFile != null ? $" uit {importFile}" : "")}, min. besparing {minPct}%" +
+                 (inline ? " — INLINE: origineel wordt na controle meteen definitief verwijderd" : ""));
+        if (NormalizeAudio) _ffmpegPath = AudioNormalizer.LocateFfmpeg();
+        UpdateAudioInfo(); // preset file may have been edited in HandBrake in the meantime
+        Log.Info("  " + AudioInfo);
+        var normalizeWith = NormalizeAudio ? _ffmpegPath : null;
+        if (NormalizeAudio && normalizeWith == null)
+        {
+            Status = "ffmpeg niet gevonden: zet 'Normaliseer audio' uit, of installeer ffmpeg (winget install Gyan.FFmpeg).";
+            Log.Error(Status);
+            IsBusy = false;
+            _cts?.Dispose();
+            _cts = null;
+            return;
+        }
+        if (normalizeWith != null) Log.Info($"  ffmpeg: {normalizeWith}");
 
         var runClock = System.Diagnostics.Stopwatch.StartNew();
         try
@@ -557,6 +790,21 @@ public sealed class MainViewModel : ViewModelBase
                     }),
                     token);
 
+                if (result.FatalReason != null)
+                {
+                    // Not this file's fault: every next file would fail the same way. Stop the run
+                    // and leave this file on "te doen" (its original was never touched).
+                    file.Status = FileStatus.Pending;
+                    file.Progress = 0;
+                    file.Error = string.Empty;
+                    FileChanged(file);
+                    fatalReason = result.FatalReason;
+                    Log.Error($"Gestopt na {i + 1} bestand(en): {fatalReason}. De overige bestanden worden niet geprobeerd; " +
+                              $"geen enkel origineel is aangeraakt. HandBrakeCLI: {_runner.ExecutablePath}");
+                    cancelled = true;
+                    break;
+                }
+
                 if (result.Cancelled)
                 {
                     file.Status = FileStatus.Pending;
@@ -579,7 +827,30 @@ public sealed class MainViewModel : ViewModelBase
                 }
                 else if (result.Success || result.Skipped)
                 {
-                    file.MkvBytes = result.MkvBytes;
+                    long mkvLen = result.MkvBytes;
+                    if (result.Success && normalizeWith != null)
+                    {
+                        CurrentDetail = "audio normaliseren…";
+                        var norm = await AudioNormalizer.NormalizeAsync(normalizeWith, file.TargetPath,
+                            pct => Post(() =>
+                            {
+                                CurrentProgress = pct;
+                                CurrentDetail = $"audio normaliseren  •  {pct:0} %";
+                            }), token);
+                        if (norm.Success)
+                        {
+                            mkvLen = norm.MkvBytes;
+                            Log.Info($"  Audio genormaliseerd: {file.Name}");
+                        }
+                        else if (norm.Cancelled)
+                        {
+                            Log.Warn($"  Normaliseren onderbroken; de .mkv blijft zonder normalisatie: {file.TargetPath}");
+                            stopAfterThis = true;
+                        }
+                        else if (!norm.Skipped)
+                            Log.Warn($"  Audio normaliseren mislukt ({norm.Error}); de .mkv blijft zonder normalisatie: {file.TargetPath}");
+                    }
+                    file.MkvBytes = mkvLen;
                     file.Verify = VerifyStatus.NotChecked;
                     file.VerifyInfo = string.Empty;
                     file.Status = FileStatus.Converted;
@@ -587,9 +858,34 @@ public sealed class MainViewModel : ViewModelBase
                     converted++;
                     Log.Info(result.Skipped
                         ? $".mkv bestond al: {file.TargetPath}"
-                        : $"Klaar: {file.Name}  {Format.Bytes(file.SizeBytes)} → {Format.Bytes(result.MkvBytes)} ({Format.Change(file.SizeBytes, result.MkvBytes)})");
+                        : $"Klaar: {file.Name}  {Format.Bytes(file.SizeBytes)} → {Format.Bytes(mkvLen)} ({Format.Change(file.SizeBytes, mkvLen)})");
                     origBytes += file.SizeBytes;
-                    mkvBytes += result.MkvBytes;
+                    mkvBytes += mkvLen;
+
+                    if (inline && !stopAfterThis && !token.IsCancellationRequested)
+                    {
+                        // Inline: controleren en bij succes het origineel meteen weggooien.
+                        FileChanged(file);
+                        CurrentDetail = "controleren…";
+                        var v = await VerifyOneAsync(file, token);
+                        if (v == VerifyStatus.Ok)
+                        {
+                            CurrentDetail = "origineel verwijderen…";
+                            long size = file.SizeBytes;
+                            if (TryDeleteOriginal(file, toRecycleBin: false))
+                            {
+                                inlineDeleted++;
+                                inlineFreed += size;
+                                Log.Info($"  Inline: origineel verwijderd ({Format.Bytes(size)} vrij): {file.FullPath}");
+                            }
+                            else inlineKept++;
+                        }
+                        else if (v != VerifyStatus.NotChecked) // NotChecked = gestopt tijdens controle
+                        {
+                            inlineKept++;
+                            Log.Warn($"  Inline: controle niet in orde ({file.VerifyInfo}), origineel blijft staan: {file.FullPath}");
+                        }
+                    }
                 }
                 else
                 {
@@ -603,14 +899,25 @@ public sealed class MainViewModel : ViewModelBase
                 FileChanged(file);
                 doneBytes += file.SizeBytes;
                 OverallProgress = doneBytes * 100.0 / totalBytes;
-                SessionText = SessionSummary(converted, failed, notWorth, origBytes, mkvBytes, running: true);
+                SessionText = SessionSummary(converted, failed, notWorth, origBytes, mkvBytes, running: true)
+                              + InlineSummary(inline, inlineDeleted, inlineKept, inlineFreed);
+                if (stopAfterThis) { cancelled = true; break; }
             }
 
-            SessionText = SessionSummary(converted, failed, notWorth, origBytes, mkvBytes, running: false);
+            SessionText = SessionSummary(converted, failed, notWorth, origBytes, mkvBytes, running: false)
+                          + InlineSummary(inline, inlineDeleted, inlineKept, inlineFreed);
             Log.Info((cancelled ? "Gestopt. " : "Klaar. ") + SessionText);
-            Status = cancelled
-                ? $"Gestopt — {converted} bestand(en) omgezet. Originelen staan er nog."
-                : $"Klaar met {label}. Originelen staan er nog — controleer en verwijder ze daarna.";
+            if (inline)
+                Status = (cancelled ? $"Gestopt — {converted} bestand(en) omgezet" : $"Klaar met {label}") +
+                         $" (inline): {inlineDeleted} origine(e)l(en) verwijderd, {Format.Bytes(inlineFreed)} vrijgemaakt" +
+                         (inlineKept > 0 ? $"; {inlineKept} niet in orde, origineel behouden." : ".");
+            else
+                Status = cancelled
+                    ? $"Gestopt — {converted} bestand(en) omgezet. Originelen staan er nog."
+                    : $"Klaar met {label}. Originelen staan er nog — controleer en verwijder ze daarna.";
+            if (fatalReason != null)
+                Status = $"GESTOPT: {fatalReason}. Werk de NVIDIA-driver bij, of kies met 'Zoeken…' een oudere " +
+                         "HandBrakeCLI (bv. dezelfde versie als je HandBrake-GUI). Details in de log.";
         }
         catch (Exception ex)
         {
@@ -619,6 +926,13 @@ public sealed class MainViewModel : ViewModelBase
         }
         finally
         {
+            if (inline && inlineDeleted > 0)
+            {
+                Root?.PruneEmpty();
+                Root?.RefreshCheckRecursive();
+                if (SelectedNode != null && Root != null && Root.Find(SelectedNode.FullPath) == null)
+                    SelectedNode = Root;
+            }
             // After an unexpected error a file may still say "bezig": put it back on "te doen".
             foreach (var f in queue.Where(f => f.IsConverting))
             {
@@ -736,6 +1050,11 @@ public sealed class MainViewModel : ViewModelBase
         file.Status = FileStatus.NotWorth;
     }
 
+    private static string InlineSummary(bool inline, int deleted, int kept, long freed)
+        => !inline ? "" :
+           $" • inline: {deleted} origine(e)l(en) verwijderd ({Format.Bytes(freed)} vrij)" +
+           (kept > 0 ? $", {kept} behouden (controle niet in orde)" : "");
+
     private static string SessionSummary(int converted, int failed, int notWorth, long orig, long mkv, bool running)
     {
         var s = $"{(running ? "Tot nu toe" : "Deze sessie")}: {converted} omgezet — " +
@@ -775,38 +1094,9 @@ public sealed class MainViewModel : ViewModelBase
                 var f = list[i];
                 CurrentFileText = $"Controleren [{i + 1}/{list.Count}] {f.RelativePath}";
                 OverallProgress = i * 100.0 / list.Count;
-                f.Verify = VerifyStatus.Checking;
-
-                if (!File.Exists(f.TargetPath) || new FileInfo(f.TargetPath).Length == 0)
-                {
-                    f.VerifyInfo = ".mkv ontbreekt of is leeg";
-                    f.Verify = VerifyStatus.Mismatch;
-                    bad++;
-                    continue;
-                }
-
-                var a = await _runner.GetDurationAsync(f.FullPath, token);
-                var b = await _runner.GetDurationAsync(f.TargetPath, token);
-
-                if (a == null || b == null)
-                {
-                    f.VerifyInfo = "duur niet leesbaar" + (b == null ? " (mkv)" : " (origineel)");
-                    f.Verify = VerifyStatus.Error;
-                    bad++;
-                }
-                else if (Math.Abs((a.Value - b.Value).TotalSeconds) <= 2)
-                {
-                    f.VerifyInfo = $"duur gelijk ({Format.Duration(b.Value)})";
-                    f.Verify = VerifyStatus.Ok;
-                    ok++;
-                }
-                else
-                {
-                    f.VerifyInfo = $"duur verschilt: {Format.Duration(a.Value)} vs {Format.Duration(b.Value)}";
-                    f.Verify = VerifyStatus.Mismatch;
-                    bad++;
-                    Log.Warn($"Duur verschilt ({f.VerifyInfo}): {f.FullPath}");
-                }
+                var v = await VerifyOneAsync(f, token);
+                token.ThrowIfCancellationRequested();
+                if (v == VerifyStatus.Ok) ok++; else bad++;
             }
             Status = $"Controle klaar: {ok} in orde, {bad} met een probleem.";
             Log.Info(Status);
@@ -821,6 +1111,146 @@ public sealed class MainViewModel : ViewModelBase
         {
             CurrentFileText = string.Empty;
             OverallProgress = 0;
+            IsBusy = false;
+            _cts?.Dispose();
+            _cts = null;
+        }
+    }
+
+    /// <summary>
+    /// Controleer één omgezet bestand: .mkv bestaat, is niet leeg en de duur komt overeen
+    /// met het origineel (±2 s). Zet Verify/VerifyInfo en geeft de status terug.
+    /// Bij stoppen: NotChecked.
+    /// </summary>
+    private async Task<VerifyStatus> VerifyOneAsync(VideoFile f, CancellationToken token)
+    {
+        f.Verify = VerifyStatus.Checking;
+        try
+        {
+            if (!File.Exists(f.TargetPath) || new FileInfo(f.TargetPath).Length == 0)
+            {
+                f.VerifyInfo = ".mkv ontbreekt of is leeg";
+                return f.Verify = VerifyStatus.Mismatch;
+            }
+
+            var a = await _runner.GetDurationAsync(f.FullPath, token);
+            var b = await _runner.GetDurationAsync(f.TargetPath, token);
+            if (token.IsCancellationRequested) return f.Verify = VerifyStatus.NotChecked;
+
+            if (a == null || b == null)
+            {
+                f.VerifyInfo = "duur niet leesbaar" + (b == null ? " (mkv)" : " (origineel)");
+                return f.Verify = VerifyStatus.Error;
+            }
+            if (Math.Abs((a.Value - b.Value).TotalSeconds) <= 2)
+            {
+                f.VerifyInfo = $"duur gelijk ({Format.Duration(b.Value)})";
+                return f.Verify = VerifyStatus.Ok;
+            }
+            f.VerifyInfo = $"duur verschilt: {Format.Duration(a.Value)} vs {Format.Duration(b.Value)}";
+            Log.Warn($"Duur verschilt ({f.VerifyInfo}): {f.FullPath}");
+            return f.Verify = VerifyStatus.Mismatch;
+        }
+        catch (OperationCanceledException)
+        {
+            f.VerifyInfo = string.Empty;
+            return f.Verify = VerifyStatus.NotChecked;
+        }
+    }
+
+    /// <summary>
+    /// Verwijder het origineel van een omgezet bestand, maar alleen als de .mkv er echt is en
+    /// niet leeg is. Bij succes verdwijnt het bestand uit de boom. Geeft true bij succes.
+    /// </summary>
+    private bool TryDeleteOriginal(VideoFile f, bool toRecycleBin)
+    {
+        if (!File.Exists(f.TargetPath) || new FileInfo(f.TargetPath).Length == 0)
+        {
+            Log.Warn($"Origineel NIET verwijderd, .mkv ontbreekt of is leeg: {f.TargetPath}");
+            return false;
+        }
+        try
+        {
+            FileOps.Delete(f.FullPath, toRecycleBin);
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Verwijderen mislukt: {f.FullPath}", ex);
+            return false;
+        }
+        if (File.Exists(f.FullPath)) return false; // e.g. user cancelled a recycle-bin dialog
+
+        var folder = f.Folder;
+        folder?.Files.Remove(f);
+        folder?.RecalculateUpwards();
+        return true;
+    }
+
+    // --- Codec check of existing .mkv files ---------------------------------------------
+    /// <summary>
+    /// Read the video codec of every .mkv in the selected folder (or the folder path when nothing
+    /// is scanned yet) straight from the file headers, and report the ones that are not H.265.
+    /// Returns the path of the CSV report, or null.
+    /// </summary>
+    public async Task<string?> CheckMkvCodecsAsync()
+    {
+        if (IsBusy) return null;
+        var root = Target?.FullPath ?? FolderPath;
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+        {
+            Status = "Kies of scan eerst een map.";
+            return null;
+        }
+
+        IsBusy = true;
+        _cts = new CancellationTokenSource();
+        var token = _cts.Token;
+        Status = $"Codecs van .mkv-bestanden lezen in {root}…";
+        Log.Info(Status);
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var all = await Task.Run(() => MkvCodecReport.Run(root, (i, n, f) => Post(() =>
+            {
+                OverallProgress = n == 0 ? 100 : i * 100.0 / n;
+                OverallDetail = $"Codec-controle: {i}/{n}";
+                CurrentFileText = f.Length > 0 ? Path.GetRelativePath(root, f) : string.Empty;
+            }), token), token);
+
+            foreach (var line in MkvCodecReport.Describe(all, root))
+                Log.Info(line);
+
+            if (all.Count == 0)
+            {
+                Status = "Geen .mkv-bestanden gevonden in deze map.";
+                return null;
+            }
+
+            var csv = MkvCodecReport.WriteCsv(all);
+            Log.Info($"Codec-rapport ({clock.Elapsed.TotalSeconds:0.0} s): {csv}");
+            var cand = all.Where(e => e.Info.Ok && !e.Info.IsModern).ToList();
+            Status = cand.Count == 0
+                ? $"Codec-controle: alle {all.Count} .mkv-bestanden zijn al H.265/AV1."
+                : $"Codec-controle: {cand.Count} van {all.Count} .mkv-bestanden zijn geen H.265 " +
+                  $"({Format.Bytes(cand.Sum(e => e.Bytes))}) — details in de log en in het rapport.";
+            return csv;
+        }
+        catch (OperationCanceledException)
+        {
+            Status = "Codec-controle gestopt.";
+            return null;
+        }
+        catch (Exception ex)
+        {
+            Status = "Codec-controle mislukt: " + ex.Message;
+            Log.Error("Codec-controle mislukt", ex);
+            return null;
+        }
+        finally
+        {
+            CurrentFileText = string.Empty;
+            OverallProgress = 0;
+            OverallDetail = "Totaal";
             IsBusy = false;
             _cts?.Dispose();
             _cts = null;
@@ -914,39 +1344,21 @@ public sealed class MainViewModel : ViewModelBase
                 OverallProgress = i * 100.0 / plan.Files.Count;
                 await Task.Delay(1); // keep the UI responsive
 
-                // Final safety net: only delete when the .mkv is really there and non-empty.
-                if (!File.Exists(f.TargetPath) || new FileInfo(f.TargetPath).Length == 0)
-                {
-                    Log.Warn($"Origineel NIET verwijderd, .mkv ontbreekt of is leeg: {f.TargetPath}");
-                    failed++;
-                    continue;
-                }
-
-                try
-                {
-                    FileOps.Delete(f.FullPath, recycle);
-                }
-                catch (Exception ex)
-                {
-                    Log.Error($"Verwijderen mislukt: {f.FullPath}", ex);
-                    failed++;
-                    continue;
-                }
-
-                if (File.Exists(f.FullPath)) // e.g. user cancelled a recycle-bin dialog
+                // Final safety net inside: only deletes when the .mkv is really there and non-empty.
+                long size = f.SizeBytes, gain = f.SavedBytes;
+                if (!TryDeleteOriginal(f, recycle))
                 {
                     failed++;
                     continue;
                 }
 
                 deleted++;
-                freed += f.SizeBytes;
-                saved += f.SavedBytes;
-                f.Folder?.Files.Remove(f);
-                f.Folder?.RecalculateUpwards();
+                freed += size;
+                saved += gain;
             }
 
             Root?.PruneEmpty();
+            Root?.RefreshCheckRecursive();
             if (SelectedNode != null && Root != null && Root.Find(SelectedNode.FullPath) == null)
                 SelectedNode = Root;
 

@@ -32,6 +32,141 @@ public sealed class FolderNode : ViewModelBase
         set => SetField(ref _isExpanded, value);
     }
 
+    // --- Checkbox (select folders to convert) -------------------------------------------
+    // true = this folder and everything below is ticked, false = nothing,
+    // null = partly (some sub-folders ticked). _ownChecked tracks this folder's own files.
+    private bool? _isChecked = false;
+    private bool _ownChecked;
+
+    /// <summary>Raised on the root node whenever any checkbox in the tree changes.</summary>
+    public event System.Action? CheckChanged;
+
+    public bool? IsChecked
+    {
+        get => _isChecked;
+        set
+        {
+            // The UI only toggles; clicking a partly-ticked folder ticks it completely.
+            var v = value ?? true;
+            if (!v && _isChecked == null) v = true;
+            SetCheckedDown(v);
+            Parent?.UpdateCheckFromChildren();
+            RootNode.CheckChanged?.Invoke();
+        }
+    }
+
+    private FolderNode RootNode
+    {
+        get
+        {
+            var n = this;
+            while (n.Parent != null) n = n.Parent;
+            return n;
+        }
+    }
+
+    private void SetCheckedDown(bool v)
+    {
+        _ownChecked = v;
+        foreach (var c in Children)
+            c.SetCheckedDown(v);
+        _isChecked = v;
+        Raise(nameof(IsChecked));
+    }
+
+    /// <summary>Derive this folder's state from its own files and its children; then the parent's.</summary>
+    private void UpdateCheckFromChildren()
+    {
+        for (var n = this; n != null; n = n.Parent)
+            n.DeriveCheck();
+    }
+
+    private void DeriveCheck()
+    {
+        bool any = false, all = true;
+        if (Files.Count > 0)
+        {
+            if (_ownChecked) any = true; else all = false;
+        }
+        foreach (var c in Children)
+        {
+            if (c._isChecked == true) any = true;
+            else if (c._isChecked == null) { any = true; all = false; }
+            else all = false;
+        }
+        bool? s = any ? (all ? true : null) : false;
+        if (s != _isChecked)
+        {
+            _isChecked = s;
+            Raise(nameof(IsChecked));
+        }
+    }
+
+    /// <summary>Re-derive every folder bottom-up (e.g. after empty folders were pruned).</summary>
+    public void RefreshCheckRecursive()
+    {
+        foreach (var c in Children)
+            c.RefreshCheckRecursive();
+        if (Files.Count > 0 || Children.Count > 0)
+            DeriveCheck();
+    }
+
+    /// <summary>Untick everything in this sub-tree.</summary>
+    public void ClearChecks()
+    {
+        SetCheckedDown(false);
+        RootNode.CheckChanged?.Invoke();
+    }
+
+    public bool AnyChecked => _isChecked != false;
+
+    /// <summary>Video files in ticked folders (each ticked folder's own files; not via the parent).</summary>
+    public IEnumerable<VideoFile> CheckedFiles()
+    {
+        if (_isChecked == false) yield break;
+        if (_ownChecked)
+            foreach (var f in Files)
+                yield return f;
+        foreach (var c in Children)
+            foreach (var f in c.CheckedFiles())
+                yield return f;
+    }
+
+    /// <summary>Paths of folders whose own files are ticked (to restore the ticks after a rescan).</summary>
+    public IEnumerable<string> CheckedPaths()
+    {
+        if (_isChecked == false) yield break;
+        if (_ownChecked) yield return FullPath;
+        foreach (var c in Children)
+            foreach (var p in c.CheckedPaths())
+                yield return p;
+    }
+
+    /// <summary>The highest fully-ticked folders (a ticked folder's sub-folders are not listed separately).</summary>
+    public IEnumerable<FolderNode> CheckedTopFolders()
+    {
+        if (_isChecked == true) { yield return this; yield break; }
+        if (_isChecked == false) yield break;
+        foreach (var c in Children)
+            foreach (var n in c.CheckedTopFolders())
+                yield return n;
+    }
+
+    /// <summary>Tick the folders listed (own files only; sub-folders get their own entry).</summary>
+    public void ApplyCheckedPaths(ISet<string> paths)
+    {
+        _ownChecked = paths.Contains(FullPath);
+        foreach (var c in Children)
+            c.ApplyCheckedPaths(paths);
+        if (Files.Count > 0 || Children.Count > 0)
+            DeriveCheck();
+        else
+        {
+            _isChecked = _ownChecked;
+            Raise(nameof(IsChecked));
+        }
+    }
+
     // --- Aggregates (recursive) ---------------------------------------------------------
     public long PendingBytes { get; private set; }
     public int PendingCount { get; private set; }

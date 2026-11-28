@@ -18,6 +18,8 @@ public static class AppSettings
     public const string MinSavingPercent = "MinSavingPercent";
     public const string OnlyVerified = "OnlyVerified";
     public const string UseRecycleBin = "UseRecycleBin";
+    public const string NormalizeAudio = "NormalizeAudio";
+    public const string InlineConvert = "InlineConvert";
 
     public static string? GetString(string name)
     {

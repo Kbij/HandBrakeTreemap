@@ -76,3 +76,6 @@ HandBrakeCLI.exe
 *.exe
 *.dll
 !Assets/**
+
+# build.ps1 -Zip
+HandBrakeTreemap-*.zip

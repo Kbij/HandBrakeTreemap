@@ -231,6 +231,56 @@ public static class PresetCatalog
         }
     }
 
+    /// <summary>
+    /// Audio "normalisation" settings of a preset (DRC, gain, normalize mix), as one line, e.g.
+    /// "DRC 2,0 • versterking +3 dB". Null when the preset file can't be read (built-in presets
+    /// don't change the volume); "uit" when the preset has none of them.
+    /// </summary>
+    public static string? DescribeAudioProcessing(string? file, string name, out bool active)
+    {
+        active = false;
+        if (string.IsNullOrWhiteSpace(file) || !File.Exists(file)) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(file),
+                new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            var root = doc.RootElement;
+            var list = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("PresetList", out var pl) ? pl : root;
+            if (FindPreset(list, name) is not { } p) return null;
+            if (!p.TryGetProperty("AudioList", out var al) || al.ValueKind != JsonValueKind.Array) return "uit";
+
+            static double Num(JsonElement a, string k) =>
+                a.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+            static bool Flag(JsonElement a, string k) =>
+                a.TryGetProperty(k, out var v) && (v.ValueKind == JsonValueKind.True ||
+                                                   (v.ValueKind == JsonValueKind.Number && v.GetDouble() != 0));
+
+            var parts = new List<string>();
+            int track = 0, tracks = al.GetArrayLength();
+            foreach (var a in al.EnumerateArray())
+            {
+                track++;
+                var t = new List<string>();
+                var enc = a.TryGetProperty("AudioEncoder", out var e) && e.ValueKind == JsonValueKind.String ? e.GetString() ?? "" : "";
+                bool passthru = enc.Contains("copy", StringComparison.OrdinalIgnoreCase);
+                double drc = Num(a, "AudioTrackDRCSlider"), gain = Num(a, "AudioTrackGainSlider");
+                if (drc > 0) t.Add($"DRC {drc:0.0}");
+                if (gain != 0) t.Add($"versterking {gain:+0.#;-0.#} dB");
+                if (Flag(a, "AudioNormalizeMixLevel")) t.Add("mix normaliseren");
+                if (t.Count == 0) continue;
+                if (!passthru) active = true;
+                parts.Add((tracks > 1 ? $"spoor {track}: " : "") + string.Join(", ", t) +
+                          (passthru ? " (passthrough: geen effect)" : ""));
+            }
+            return parts.Count == 0 ? "uit" : string.Join(" • ", parts);
+        }
+        catch (Exception ex)
+        {
+            Log.Warn($"Audio-instellingen van preset niet te lezen: {ex.Message}");
+            return null;
+        }
+    }
+
     private static JsonElement? FindPreset(JsonElement list, string name)
     {
         if (list.ValueKind != JsonValueKind.Array) return null;

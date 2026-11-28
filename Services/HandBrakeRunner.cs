@@ -21,6 +21,11 @@ public sealed class ConversionResult
     public bool Cancelled { get; init; }
     public long MkvBytes { get; init; }
     public string? Error { get; init; }
+    /// <summary>
+    /// Set when the failure is not about this file but about the setup (e.g. NVIDIA driver too old
+    /// for this HandBrakeCLI): every next file would fail the same way, so the queue should stop.
+    /// </summary>
+    public string? FatalReason { get; init; }
 }
 
 /// <summary>Wraps the HandBrakeCLI executable: discovery, transcoding and duration probing.</summary>
@@ -56,6 +61,10 @@ public sealed class HandBrakeRunner
     public static string? LocateExecutable()
     {
         var exeName = DefaultName;
+
+        // Downloaded with "Tools bijwerken" (always the latest version): first choice.
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && File.Exists(ToolUpdater.HandBrakeCliPath))
+            return ToolUpdater.HandBrakeCliPath;
 
         var pathVar = Environment.GetEnvironmentVariable("PATH") ?? string.Empty;
         foreach (var dir in pathVar.Split(Path.PathSeparator))
@@ -162,8 +171,9 @@ public sealed class HandBrakeRunner
     {
         try
         {
+            using var src = LongPath.ForReading(path);
             var (output, _) = await RunToEndAsync(
-                new[] { "--scan", "--previews", "1:0", "--input", path }, token);
+                new[] { "--scan", "--previews", "1:0", "--input", src.Path }, token);
             var m = DurationRegex.Match(output);
             if (!m.Success)
             {
@@ -190,8 +200,9 @@ public sealed class HandBrakeRunner
     {
         try
         {
+            using var src = LongPath.ForReading(path);
             var (output, _) = await RunToEndAsync(
-                new[] { "--json", "--scan", "--previews", "1:0", "--input", path }, token);
+                new[] { "--json", "--scan", "--previews", "1:0", "--input", src.Path }, token);
             return output;
         }
         catch (OperationCanceledException)
@@ -244,6 +255,10 @@ public sealed class HandBrakeRunner
 
         var tempPath = FolderScanner.TempFor(outputPath);
         TryDelete(tempPath);
+        // Paths of 260+ characters: HandBrake gets a short alias for the input and writes to a short
+        // temp name; the result is moved to the (long) final name afterwards.
+        using var src = LongPath.ForReading(inputPath);
+        var hbOut = LongPath.WritePathFor(tempPath, FolderScanner.TempSuffix);
 
         var psi = BaseStartInfo();
         if (!string.IsNullOrWhiteSpace(presetImportFile) && File.Exists(presetImportFile))
@@ -254,9 +269,9 @@ public sealed class HandBrakeRunner
         psi.ArgumentList.Add("--preset");
         psi.ArgumentList.Add(presetName);
         psi.ArgumentList.Add("--input");
-        psi.ArgumentList.Add(inputPath);
+        psi.ArgumentList.Add(src.Path);
         psi.ArgumentList.Add("--output");
-        psi.ArgumentList.Add(tempPath);
+        psi.ArgumentList.Add(hbOut);
         psi.ArgumentList.Add("--format");
         psi.ArgumentList.Add("av_mkv"); // force Matroska whatever the preset says
         Log.Info($"Omzetten: {Quote(psi.FileName)} {string.Join(" ", psi.ArgumentList.Select(Quote))}");
@@ -327,18 +342,18 @@ public sealed class HandBrakeRunner
             if (token.IsCancellationRequested)
             {
                 try { proc.WaitForExit(5000); } catch { }
-                TryDelete(tempPath);
+                TryDelete(hbOut);
                 return new ConversionResult { Cancelled = true, Error = "Geannuleerd" };
             }
 
-            if (proc.ExitCode == 0 && File.Exists(tempPath) && new FileInfo(tempPath).Length > 0)
+            if (proc.ExitCode == 0 && File.Exists(hbOut) && new FileInfo(hbOut).Length > 0)
             {
-                File.Move(tempPath, outputPath);
+                File.Move(hbOut, outputPath);
                 onProgress?.Invoke(new EncodeProgress(100, null, null, TimeSpan.Zero));
                 return new ConversionResult { Success = true, MkvBytes = new FileInfo(outputPath).Length };
             }
 
-            TryDelete(tempPath);
+            TryDelete(hbOut);
             string tail, full;
             List<string> headCopy;
             lock (stderr)
@@ -348,12 +363,12 @@ public sealed class HandBrakeRunner
                 full = string.Join(Environment.NewLine, head) + Environment.NewLine +
                        "----- (laatste regels) -----" + Environment.NewLine + stderr;
             }
-            ReportFailure(proc.ExitCode, headCopy, full);
-            return new ConversionResult { Error = $"exit {proc.ExitCode}. {tail}" };
+            var fatal = ReportFailure(proc.ExitCode, headCopy, full);
+            return new ConversionResult { Error = $"exit {proc.ExitCode}. {tail}", FatalReason = fatal };
         }
         catch (Exception ex)
         {
-            TryDelete(tempPath);
+            TryDelete(hbOut);
             return new ConversionResult { Error = ex.Message };
         }
     }
@@ -367,7 +382,8 @@ public sealed class HandBrakeRunner
     /// On a failed encode: log the telling lines and keep HandBrake's full log in
     /// %LOCALAPPDATA%\HandBrakeTreemap\handbrake-laatste-fout.log.
     /// </summary>
-    private static void ReportFailure(int exitCode, List<string> lines, string fullLog)
+    /// <returns>A reason when the failure is caused by the setup (driver/encoder), not by the file.</returns>
+    private static string? ReportFailure(int exitCode, List<string> lines, string fullLog)
     {
         var meaning = exitCode switch
         {
@@ -391,8 +407,14 @@ public sealed class HandBrakeRunner
         }
 
         // Known, fixable causes → a plain-language hint.
-        if (fullLog.Contains("minimum required Nvidia driver", StringComparison.OrdinalIgnoreCase) ||
-            fullLog.Contains("required nvenc API version", StringComparison.OrdinalIgnoreCase))
+        string? fatal = null;
+        bool driverTooOld = fullLog.Contains("minimum required Nvidia driver", StringComparison.OrdinalIgnoreCase) ||
+                            fullLog.Contains("required nvenc API version", StringComparison.OrdinalIgnoreCase);
+        if (driverTooOld)
+            fatal = "NVIDIA-driver te oud voor deze HandBrakeCLI (NVENC)";
+        else if (exitCode == 3 && fullLog.Contains("Failure to initialise thread", StringComparison.OrdinalIgnoreCase))
+            fatal = "video-encoder start niet (HandBrake exitcode 3)";
+        if (driverTooOld)
             Log.Error("OORZAAK: de NVIDIA-driver is te oud voor deze HandBrakeCLI (NVENC). " +
                       "Oplossing: werk de NVIDIA-driver bij (570 of nieuwer), of gebruik een HandBrakeCLI met " +
                       "dezelfde versie als je HandBrake-GUI (bv. 1.8.x) en kies die met 'Zoeken…'.");
@@ -407,6 +429,7 @@ public sealed class HandBrakeRunner
             Log.Info($"  Volledig HandBrake-log: {path}");
         }
         catch { /* best effort */ }
+        return fatal;
     }
 
     private ProcessStartInfo BaseStartInfo() => new()
