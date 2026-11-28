@@ -20,6 +20,9 @@ public static class AppSettings
     public const string UseRecycleBin = "UseRecycleBin";
     public const string NormalizeAudio = "NormalizeAudio";
     public const string InlineConvert = "InlineConvert";
+    public const string TimerEnabled = "TimerEnabled";
+    public const string TimerStart = "TimerStart";
+    public const string TimerStop = "TimerStop";
 
     public static string? GetString(string name)
     {
@@ -55,6 +58,13 @@ public static class AppSettings
         => GetString(name) is { } s && bool.TryParse(s, out var b) ? b : null;
 
     public static void SetBool(string name, bool value) => SetString(name, value.ToString());
+
+    /// <summary>Time of day stored as "HH:mm".</summary>
+    public static TimeSpan? GetTime(string name)
+        => GetString(name) is { } s && TimeSpan.TryParseExact(s, @"hh\:mm", CultureInfo.InvariantCulture, out var t) ? t : null;
+
+    public static void SetTime(string name, TimeSpan value)
+        => SetString(name, value.ToString(@"hh\:mm", CultureInfo.InvariantCulture));
 
     public static decimal? GetDecimal(string name)
         => GetString(name) is { } s && decimal.TryParse(s, NumberStyles.Number, CultureInfo.InvariantCulture, out var d) ? d : null;

@@ -37,6 +37,11 @@ Een WinDirStat-achtige desktop-tool om **volledige mappen in één keer** om te 
      wordt elk bestand meteen afgewerkt: omzetten → controleren (duur) → origineel **definitief** verwijderen
      (niet naar de prullenbak, want die geeft geen ruimte vrij) → volgende bestand. Is de controle niet in
      orde, dan blijft het origineel staan. Stop je tijdens de controle, dan blijft het origineel ook staan.
+   - **Timer actief** met een **start**- en **stop**uur (bv. 22:00–07:00): omzetten gebeurt alleen binnen
+     dat venster, want het vraagt veel CPU. Klik je buiten het venster op omzetten, dan wacht de wachtrij
+     tot het startuur. Op het stopuur wordt het bestand dat bezig is afgebroken (het tijdelijke bestand
+     wordt opgeruimd) en bij de volgende start opnieuw gedaan. Je kunt de timer tijdens een run aan- en
+     uitzetten of de uren wijzigen; dat geldt binnen ~15 seconden. **Stop** stopt ook tijdens het wachten.
 4. **Verwijder originelen…** verwijdert de originelen van omgezette bestanden in de geselecteerde map.
    - Standaard alleen bestanden die de duurcontrole doorstaan hebben (**Alleen gecontroleerde**).
    - Op Windows standaard **naar de prullenbak** (let op: op netwerkschijven is er geen prullenbak).

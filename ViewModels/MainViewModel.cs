@@ -47,6 +47,9 @@ public sealed class MainViewModel : ViewModelBase
         UseRecycleBin = FileOps.RecycleBinSupported && (AppSettings.GetBool(AppSettings.UseRecycleBin) ?? true);
         NormalizeAudio = AppSettings.GetBool(AppSettings.NormalizeAudio) ?? false;
         InlineConvert = AppSettings.GetBool(AppSettings.InlineConvert) ?? false;
+        TimerStart = AppSettings.GetTime(AppSettings.TimerStart) ?? new TimeSpan(22, 0, 0);
+        TimerStop = AppSettings.GetTime(AppSettings.TimerStop) ?? new TimeSpan(7, 0, 0);
+        TimerEnabled = AppSettings.GetBool(AppSettings.TimerEnabled) ?? false;
         _savedPresetName = AppSettings.GetString(AppSettings.Preset);
 
         foreach (var n in PresetCatalog.FallbackBuiltIn)
@@ -299,6 +302,128 @@ public sealed class MainViewModel : ViewModelBase
     {
         get => _inlineConvert;
         set { if (SetField(ref _inlineConvert, value)) Save(AppSettings.InlineConvert, value.ToString()); }
+    }
+
+    // --- Timer (only convert between start and stop, e.g. at night) -----------------------
+    // Can be changed during a run: the convert loop reads these values live.
+    private bool _timerEnabled;
+    public bool TimerEnabled
+    {
+        get => _timerEnabled;
+        set
+        {
+            if (!SetField(ref _timerEnabled, value)) return;
+            Save(AppSettings.TimerEnabled, value.ToString());
+            UpdateTimerInfo();
+        }
+    }
+
+    private TimeSpan? _timerStart;
+    public TimeSpan? TimerStart
+    {
+        get => _timerStart;
+        set
+        {
+            if (!SetField(ref _timerStart, value)) return;
+            if (value is { } t && !_loadingSettings) AppSettings.SetTime(AppSettings.TimerStart, t);
+            UpdateTimerInfo();
+        }
+    }
+
+    private TimeSpan? _timerStop;
+    public TimeSpan? TimerStop
+    {
+        get => _timerStop;
+        set
+        {
+            if (!SetField(ref _timerStop, value)) return;
+            if (value is { } t && !_loadingSettings) AppSettings.SetTime(AppSettings.TimerStop, t);
+            UpdateTimerInfo();
+        }
+    }
+
+    private string _timerInfo = string.Empty;
+    public string TimerInfo { get => _timerInfo; private set => SetField(ref _timerInfo, value); }
+
+    private static string Hm(TimeSpan t) => t.ToString(@"hh\:mm");
+
+    /// <summary>Timer on and both times set: conversions only run inside [start, stop).</summary>
+    private bool TimerApplies => TimerEnabled && TimerStart.HasValue && TimerStop.HasValue;
+
+    /// <summary>
+    /// Inside the conversion window? A window past midnight (22:00–07:00) works too;
+    /// start == stop means "always".
+    /// </summary>
+    private bool InTimerWindow(DateTime now)
+    {
+        if (!TimerApplies) return true;
+        TimeSpan start = TimerStart!.Value, stop = TimerStop!.Value, t = now.TimeOfDay;
+        if (start == stop) return true;
+        return start < stop ? t >= start && t < stop : t >= start || t < stop;
+    }
+
+    private DateTime NextTimerStart(DateTime now)
+    {
+        var at = now.Date + TimerStart!.Value;
+        return at > now ? at : at.AddDays(1);
+    }
+
+    private void UpdateTimerInfo()
+    {
+        if (!TimerEnabled) { TimerInfo = "Timer uit: omzetten start meteen."; return; }
+        if (!TimerApplies) { TimerInfo = "Kies een start- en stopuur."; return; }
+        TimerInfo = TimerStart == TimerStop
+            ? "Start = stop: de timer laat altijd omzetten toe."
+            : $"Omzetten alleen tussen {Hm(TimerStart!.Value)} en {Hm(TimerStop!.Value)}. " +
+              "Buiten dat venster wacht de wachtrij; een bestand dat bij het stopuur nog bezig is, " +
+              "wordt afgebroken en bij de volgende start opnieuw gedaan.";
+    }
+
+    /// <summary>
+    /// Waits until the timer window is open (or the timer is switched off). Returns false when the
+    /// run was stopped while waiting. Re-checks every 15 s so changing the settings takes effect.
+    /// </summary>
+    private async Task<bool> WaitForTimerWindowAsync(System.Diagnostics.Stopwatch runClock, CancellationToken token)
+    {
+        if (InTimerWindow(DateTime.Now)) return true;
+        runClock.Stop(); // waiting time doesn't count for the ETA
+        string? lastLogged = null;
+        try
+        {
+            while (!InTimerWindow(DateTime.Now))
+            {
+                var next = NextTimerStart(DateTime.Now);
+                var msg = $"Wacht op timer: start om {next:HH:mm}" + (next.Date != DateTime.Today ? " (morgen)" : "");
+                if (msg != lastLogged) { Log.Info(msg); lastLogged = msg; }
+                var left = next - DateTime.Now;
+                CurrentDetail = $"{msg}  •  nog {Format.Duration(left < TimeSpan.Zero ? TimeSpan.Zero : left)}";
+                try { await Task.Delay(TimeSpan.FromSeconds(15), token); }
+                catch (OperationCanceledException) { return false; }
+            }
+            Log.Info("Timer: omzetvenster open, verder met omzetten.");
+            return true;
+        }
+        finally { runClock.Start(); }
+    }
+
+    /// <summary>Cancels <paramref name="fileCts"/> as soon as the timer window closes.</summary>
+    private async Task WatchTimerWindowAsync(CancellationTokenSource fileCts, Action onClosed, CancellationToken stopWatching)
+    {
+        try
+        {
+            while (!stopWatching.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), stopWatching);
+                if (!InTimerWindow(DateTime.Now))
+                {
+                    onClosed();
+                    fileCts.Cancel();
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
     }
 
     // --- Tree ---------------------------------------------------------------------------
@@ -721,6 +846,7 @@ public sealed class MainViewModel : ViewModelBase
         Log.Info($"{logTitle} — {queue.Count} bestand(en), {Format.Bytes(totalBytes)}, " +
                  $"preset '{preset}'{(importFile != null ? $" uit {importFile}" : "")}, min. besparing {minPct}%" +
                  (inline ? " — INLINE: origineel wordt na controle meteen definitief verwijderd" : ""));
+        if (TimerApplies) Log.Info("  Timer: " + TimerInfo);
         if (NormalizeAudio) _ffmpegPath = AudioNormalizer.LocateFfmpeg();
         UpdateAudioInfo(); // preset file may have been edited in HandBrake in the meantime
         Log.Info("  " + AudioInfo);
@@ -744,6 +870,13 @@ public sealed class MainViewModel : ViewModelBase
                 if (token.IsCancellationRequested) { cancelled = true; break; }
 
                 var file = queue[i];
+                if (!InTimerWindow(DateTime.Now))
+                {
+                    CurrentFileText = $"[{i + 1}/{queue.Count}] volgende: {file.RelativePath}";
+                    CurrentProgress = 0;
+                    Status = $"{label}: wacht op timer ({i} van {queue.Count} klaar)";
+                    if (!await WaitForTimerWindowAsync(runClock, token)) { cancelled = true; break; }
+                }
                 var baseBytes = doneBytes;
                 file.Status = FileStatus.Converting;
                 file.Progress = 0;
@@ -755,6 +888,12 @@ public sealed class MainViewModel : ViewModelBase
                 int fileNo = i + 1;
                 int lastLoggedDecile = 0;
                 CurrentDetail = "starten…";
+                // The timer can interrupt HandBrake at the stop time (only HandBrake: audio
+                // normalisation and the inline check of a finished file still complete).
+                using var fileCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                using var watchCts = new CancellationTokenSource();
+                bool timerClosed = false;
+                var watcher = WatchTimerWindowAsync(fileCts, () => timerClosed = true, watchCts.Token);
                 var result = await _runner.ConvertAsync(
                     file.FullPath, file.TargetPath, preset, importFile,
                     p => Post(() =>
@@ -788,7 +927,22 @@ public sealed class MainViewModel : ViewModelBase
                             Log.Info($"  {file.Name}: {CurrentDetail}");
                         }
                     }),
-                    token);
+                    fileCts.Token);
+                watchCts.Cancel();
+                await watcher;
+
+                if (result.Cancelled && timerClosed && !token.IsCancellationRequested)
+                {
+                    // Stop time reached: this file goes back on "te doen" and is redone from the
+                    // start when the window opens again (the loop waits for that).
+                    file.Status = FileStatus.Pending;
+                    file.Progress = 0;
+                    FileChanged(file);
+                    Log.Info($"Timer: stopuur bereikt, omzetten van {file.Name} afgebroken; " +
+                             "dit bestand wordt bij de volgende start opnieuw gedaan.");
+                    i--;
+                    continue;
+                }
 
                 if (result.FatalReason != null)
                 {

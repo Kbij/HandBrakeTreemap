@@ -235,6 +235,24 @@
                            Classes="muted" TextTrimming="CharacterEllipsis"/>
             </Grid>
 
+            <!-- Timer: only convert between start and stop (CPU-heavy, e.g. at night). Changeable during a run. -->
+            <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,Auto,*">
+                <CheckBox Grid.Column="0" Content="Timer actief" IsChecked="{Binding TimerEnabled}"
+                          VerticalAlignment="Center"
+                          ToolTip.Tip="Omzetten alleen tussen het start- en stopuur (bv. 's nachts). Klik je buiten dat venster op omzetten, dan wacht de wachtrij tot het startuur. Op het stopuur wordt het bestand dat bezig is afgebroken en bij de volgende start opnieuw gedaan."/>
+                <TextBlock Grid.Column="1" Text="Start:" VerticalAlignment="Center" Margin="16,0,6,0"/>
+                <TimePicker Grid.Column="2" SelectedTime="{Binding TimerStart, Mode=TwoWay}"
+                            ClockIdentifier="24HourClock" MinuteIncrement="5"
+                            IsEnabled="{Binding TimerEnabled}"/>
+                <TextBlock Grid.Column="3" Text="Stop:" VerticalAlignment="Center" Margin="16,0,6,0"/>
+                <TimePicker Grid.Column="4" SelectedTime="{Binding TimerStop, Mode=TwoWay}"
+                            ClockIdentifier="24HourClock" MinuteIncrement="5"
+                            IsEnabled="{Binding TimerEnabled}"/>
+                <TextBlock Grid.Column="5" Text="{Binding TimerInfo}" Classes="muted" FontSize="12"
+                           Margin="16,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                           ToolTip.Tip="{Binding TimerInfo}"/>
+            </Grid>
+
             <Grid ColumnDefinitions="Auto,Auto,Auto,*,Auto,Auto,Auto">
                 <!-- One convert button: ticked folders when there are ticks, otherwise the selected folder. -->
                 <Button Grid.Column="0" Content="{Binding ConvertButtonText}" Click="OnConvert"

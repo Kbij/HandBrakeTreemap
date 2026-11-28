@@ -40,8 +40,17 @@ try {
         throw "dotnet niet gevonden. Installeer de .NET 8 SDK (winget install Microsoft.DotNet.SDK.8)."
     }
 
-    # The app locks its own exe while running; a build would then fail half-way.
-    $running = Get-Process -Name 'HandBrakeTreemap' -ErrorAction SilentlyContinue
+    # The app locks its own exe while running; a build would then fail half-way. Only instances
+    # started from this project folder (bin\..., publish\...) matter: a copy elsewhere locks nothing here.
+    $root = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('\') + '\'
+    $all = @(Get-Process -Name 'HandBrakeTreemap' -ErrorAction SilentlyContinue)
+    $running = @($all | Where-Object {
+        $_.Path -and [IO.Path]::GetFullPath($_.Path).StartsWith($root, [StringComparison]::OrdinalIgnoreCase)
+    })
+    $elsewhere = @($all | Where-Object { $running -notcontains $_ })
+    if ($elsewhere) {
+        Write-Host "HandBrake Treemap draait ook buiten deze map (PID $($elsewhere.Id -join ', ')); die wordt niet aangeraakt." -ForegroundColor DarkGray
+    }
     if ($running) {
         Write-Warning "HandBrake Treemap draait nog (PID $($running.Id -join ', ')). Sluit het eerst."
         $answer = Read-Host "Nu afsluiten? (j/N)"
